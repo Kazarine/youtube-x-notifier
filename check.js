@@ -1,8 +1,8 @@
 const fs = require('fs');
 
 // ===== 設定エリア =====
-const CHANNEL_ID = process.env.UCI8viFiYFS12IH2Yodxm0XA;
-const DISCORD_WEBHOOK_URL = process.env.https://discord.com/api/webhooks/1581655004547256454/FY9LE86pyGRWpzA8n66nhqnf4xwLp-WwtWvwgDKgi2S0jaQg-XIM1c879idXokICu1YO;
+const CHANNEL_ID = process.env.YOUTUBE_CHANNEL_ID;
+const DISCORD_WEBHOOK_URL = process.env.DISCORD_WEBHOOK_URL;
 const EXCLUDE_SHORTS = true; // ショート動画を除外する場合は true
 const STATE_FILE = 'last_video_id.txt';
 
