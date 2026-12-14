@@ -2,7 +2,7 @@ name: YouTube to Discord Notifier
 
 on:
   schedule:
-    - cron: '*/15 * * * *' # 15分おきに実行
+    - cron: '*/10 * * * *' # 15分おきに実行
   workflow_dispatch: # 手動テスト実行用ボタンを有効化
 
 permissions:
