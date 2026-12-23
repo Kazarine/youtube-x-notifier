@@ -15,7 +15,7 @@ const YOUTUBE_DRAFT_MODE = false; // YouTube本番運用は false（下書きテ
 const WP_ENABLED = true; // WordPress監視を有効にする場合は true
 const WP_RSS_URL = 'https://smartgamecap.net/?feed=rss2';
 const WP_STATE_FILE = 'last_wp_id.txt';
-const WP_DRAFT_MODE = true; // ★初回テスト時は true、確認後に false へ変更
+const WP_DRAFT_MODE = false; // ★初回テスト時は true、確認後に false へ変更
 
 // タイトルに応じたハッシュタグのルール（上から優先判定・共通）
 const RULES = [
