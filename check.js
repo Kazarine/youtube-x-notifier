@@ -69,7 +69,8 @@ async function postToBuffer(tweetText) {
     channelId: BUFFER_CHANNEL_ID,
     text: tweetText,
     schedulingType: 'automatic',
-    ...(BUFFER_DRAFT_MODE ? { saveToDraft: true } : { mode: 'shareNow' })
+    mode: BUFFER_DRAFT_MODE ? 'addToQueue' : 'shareNow',
+    ...(BUFFER_DRAFT_MODE ? { saveToDraft: true } : {})
   };
 
   const res = await fetch('https://api.buffer.com', {
