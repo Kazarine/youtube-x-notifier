@@ -2,7 +2,7 @@ name: YouTube to Discord Notifier
 
 on:
   schedule:
-    - cron: '*/10 * * * *' # 15分おきに実行
+    - cron: '*/10 * * * *' # 10分おきに実行
   workflow_dispatch: # 手動テスト実行用ボタンを有効化
 
 permissions:
@@ -24,6 +24,8 @@ jobs:
         env:
           YOUTUBE_CHANNEL_ID: ${{ secrets.YOUTUBE_CHANNEL_ID }}
           DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+          BUFFER_API_KEY: ${{ secrets.BUFFER_API_KEY }}
+          BUFFER_CHANNEL_ID: ${{ secrets.BUFFER_CHANNEL_ID }}
         run: node check.js
 
       - name: Commit updated video ID
