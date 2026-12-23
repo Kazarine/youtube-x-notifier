@@ -7,7 +7,7 @@ const BUFFER_API_KEY = process.env.BUFFER_API_KEY;
 const BUFFER_CHANNEL_ID = process.env.BUFFER_CHANNEL_ID;
 
 const EXCLUDE_SHORTS = true; // ショート動画を除外する場合は true
-const BUFFER_DRAFT_MODE = true; // ★初回テスト時は true（下書き保存）、本番運用時に false へ変更
+const BUFFER_DRAFT_MODE = false; // ★初回テスト時は true（下書き保存）、本番運用時に false へ変更
 const STATE_FILE = 'last_video_id.txt';
 
 // タイトルに応じたハッシュタグのルール（上から優先判定）
