@@ -1,4 +1,4 @@
-name: YouTube to Discord Notifier
+name: YouTube & WordPress Notifier
 
 on:
   schedule:
@@ -9,7 +9,7 @@ permissions:
   contents: write
 
 jobs:
-  check-youtube:
+  check-feeds:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -28,12 +28,15 @@ jobs:
           BUFFER_CHANNEL_ID: ${{ secrets.BUFFER_CHANNEL_ID }}
         run: node check.js
 
-      - name: Commit updated video ID
+      - name: Commit updated state files
+        if: ${{ !cancelled() }}
         run: |
-          if [[ -n $(git status --porcelain last_video_id.txt) ]]; then
+          if [[ -n $(git status --porcelain last_video_id.txt last_wp_id.txt) ]]; then
             git config user.name "github-actions[bot]"
             git config user.email "github-actions[bot]@users.noreply.github.com"
-            git add last_video_id.txt
-            git commit -m "Update last_video_id.txt"
+            for f in last_video_id.txt last_wp_id.txt; do
+              [[ -e "$f" ]] && git add "$f"
+            done
+            git commit -m "Update state files"
             git push
           fi
