@@ -4,6 +4,16 @@ on:
   schedule:
     - cron: '*/10 * * * *' # 10分おきに実行
   workflow_dispatch: # 手動テスト実行用ボタンを有効化
+    inputs:
+      dry_run:
+        description: 'ドライラン（投稿・削除・状態保存をせず確認ログのみ出力）'
+        required: false
+        type: boolean
+        default: false
+
+concurrency:
+  group: youtube-wp-notifier
+  cancel-in-progress: false
 
 permissions:
   contents: write
@@ -11,6 +21,7 @@ permissions:
 jobs:
   check-feeds:
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -28,10 +39,11 @@ jobs:
           BUFFER_CHANNEL_ID: ${{ secrets.BUFFER_CHANNEL_ID }}
           BLUESKY_HANDLE: ${{ secrets.BLUESKY_HANDLE }}
           BLUESKY_APP_PASSWORD: ${{ secrets.BLUESKY_APP_PASSWORD }}
+          DRY_RUN: ${{ inputs.dry_run }}
         run: node check.js
 
       - name: Commit updated state files
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && inputs.dry_run != true && inputs.dry_run != 'true' }}
         run: |
           if [[ -n $(git status --porcelain last_video_id.txt last_wp_id.txt pending_deletes.json) ]]; then
             git config user.name "github-actions[bot]"
@@ -39,6 +51,51 @@ jobs:
             for f in last_video_id.txt last_wp_id.txt pending_deletes.json; do
               [[ -e "$f" ]] && git add "$f"
             done
-            git commit -m "Update state files"
-            git push
+            if ! git diff --cached --quiet; then
+              git commit -m "Update state files"
+              BRANCH="${GITHUB_REF_NAME}"
+              if ! git pull --rebase origin "$BRANCH"; then
+                git rebase --abort 2>/dev/null
+                exit 1
+              fi
+              git push origin "HEAD:$BRANCH"
+            fi
           fi
+
+      - name: Notify Discord on workflow failure
+        if: failure()
+        env:
+          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          EVENT_NAME: ${{ github.event_name }}
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          node -e '
+            const urlStr = process.env.DISCORD_WEBHOOK_URL;
+            if (!urlStr) process.exit(0);
+            const dryRunLabel = process.env.DRY_RUN === "true" ? "true" : "false";
+            const payload = {
+              content: "🚨 **YouTube & WordPress Notifier が異常終了しました**",
+              embeds: [{
+                title: "Actions の実行ログを開く",
+                url: process.env.RUN_URL,
+                color: 0xe74c3c,
+                description:
+                  "・トリガー: `" + process.env.EVENT_NAME + "`\n" +
+                  "・dry_run: `" + dryRunLabel + "`\n\n" +
+                  "RSS取得失敗・Discord通知失敗・Git push競合・タイムアウトなどが発生した可能性があります。"
+              }]
+            };
+            fetch(urlStr.trim(), {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify(payload),
+              signal: AbortSignal.timeout(10000)
+            }).then(res => {
+              if (!res.ok) {
+                console.error("障害通知の送信に失敗 HTTP " + res.status);
+              }
+            }).catch(err => {
+              console.error("障害通知の送信エラー:", err.message);
+            });
+          '
