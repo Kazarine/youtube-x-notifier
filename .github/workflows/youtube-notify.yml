@@ -34,6 +34,7 @@ jobs:
       - name: Run check script
         env:
           YOUTUBE_CHANNEL_ID: ${{ secrets.YOUTUBE_CHANNEL_ID }}
+          YOUTUBE_API_KEY: ${{ secrets.YOUTUBE_API_KEY }}
           DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
           BUFFER_API_KEY: ${{ secrets.BUFFER_API_KEY }}
           BUFFER_CHANNEL_ID: ${{ secrets.BUFFER_CHANNEL_ID }}
@@ -83,7 +84,7 @@ jobs:
                 description:
                   "・トリガー: `" + process.env.EVENT_NAME + "`\n" +
                   "・dry_run: `" + dryRunLabel + "`\n\n" +
-                  "RSS取得失敗・Discord通知失敗・Git push競合・タイムアウトなどが発生した可能性があります。"
+                  "API/RSS取得失敗・Discord通知失敗・Git push競合・タイムアウトなどが発生した可能性があります。"
               }]
             };
             fetch(urlStr.trim(), {
