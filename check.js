@@ -5,6 +5,7 @@ const { execFileSync } = require('child_process');
 
 // ===== 設定エリア =====
 const CHANNEL_ID = process.env.YOUTUBE_CHANNEL_ID;
+const YOUTUBE_API_KEY = process.env.YOUTUBE_API_KEY;
 const DISCORD_WEBHOOK_URL = process.env.DISCORD_WEBHOOK_URL;
 const BUFFER_API_KEY = process.env.BUFFER_API_KEY;
 const BUFFER_CHANNEL_ID = process.env.BUFFER_CHANNEL_ID;
@@ -17,14 +18,16 @@ const DRY_RUN = process.env.DRY_RUN === 'true';
 // 通信タイムアウト・リトライ設定
 const FETCH_TIMEOUT_MS = 15000;
 const IMAGE_FETCH_TIMEOUT_MS = 10000;
+const SHORTS_CHECK_TIMEOUT_MS = 5000;
 const RETRY_DELAY_MS = 3000;
 
 // 大量誤爆防止ストッパー設定
 const MAX_ITEM_AGE_HOURS = 24; // 公開からこの時間より古い項目はスキップ（0で無効）
 const MAX_POSTS_PER_RUN = 3; // 1回の実行で投稿する最大件数（超過分は次回に繰り越し）
-const STOP_ON_MISSING_LAST_ID = true; // lastIdがRSSに見つからない異常時は停止してDiscord警告
+const STOP_ON_MISSING_LAST_ID = true; // lastIdが最新一覧に見つからない異常時は停止してDiscord警告
 
-// YouTube設定
+// YouTube設定（Data API v3）
+const YOUTUBE_API_MAX_RESULTS = 15; // 1回の取得件数（最大50、消費は常に1ユニット）
 const EXCLUDE_SHORTS = true; // ショート動画を除外する場合は true
 const YOUTUBE_STATE_FILE = 'last_video_id.txt';
 const YOUTUBE_DRAFT_MODE = false; // 本番運用は false（下書きテスト時のみ true）
@@ -1095,7 +1098,7 @@ async function sendMissingIdWarningToDiscord(label, stateFile, lastId, latestIte
     content: '⚠️ **[' + label + '] 過去投稿の誤爆防止のため自動投稿を停止しました**',
     embeds: [
       {
-        title: '記録済みIDがRSSフィード内に見つかりませんでした',
+        title: '記録済みIDが最新一覧に見つかりませんでした',
         color: 0xf39c12,
         description:
           '直近の' +
@@ -1335,10 +1338,10 @@ async function processNewItems(entries, { label, stateFile, defaultTags, draftMo
 
   const lastIndex = entries.findIndex(item => item.id === lastId);
 
-  // lastIdがフィード内に見つからない異常時（直近投稿の削除・非公開など）のストッパー
+  // lastIdが一覧に見つからない異常時（直近投稿の削除・非公開など）のストッパー
   if (lastIndex === -1 && STOP_ON_MISSING_LAST_ID) {
     console.error(
-      '[' + label + '] 記録済みID (' + lastId + ') がRSSに見つかりません。最新ID: ' + entries[0].id
+      '[' + label + '] 記録済みID (' + lastId + ') が最新一覧に見つかりません。最新ID: ' + entries[0].id
     );
     if (DRY_RUN) {
       console.log('[DRY RUN][' + label + '] 本番では誤爆防止のため停止しDiscordへ警告を送ります');
@@ -1361,7 +1364,10 @@ async function processNewItems(entries, { label, stateFile, defaultTags, draftMo
   let skippedOldCount = 0;
 
   for (const item of candidates) {
-    if (skipFilter && skipFilter(item)) continue;
+    if (skipFilter && (await skipFilter(item))) {
+      console.log('[' + label + '] 除外条件に一致したためスキップ:', item.title);
+      continue;
+    }
     if (isItemTooOld(item, nowMs)) {
       skippedOldCount += 1;
       console.log(
@@ -1375,8 +1381,15 @@ async function processNewItems(entries, { label, stateFile, defaultTags, draftMo
 
   if (eligible.length === 0) {
     if (DRY_RUN) {
-      const sample = entries.find(item => !(skipFilter && skipFilter(item)));
-      const target = sample ? sample : entries[0];
+      let target = entries[0];
+      if (skipFilter) {
+        for (const item of entries) {
+          if (!(await skipFilter(item))) {
+            target = item;
+            break;
+          }
+        }
+      }
       console.log('[DRY RUN][' + label + '] 新着なしのため最新1件を確認します ->', target.id);
       await previewItemForDryRun(target, defaultTags, label);
     } else {
@@ -1526,48 +1539,150 @@ async function processNewItems(entries, { label, stateFile, defaultTags, draftMo
   return hasError;
 }
 
-async function checkYouTube() {
-  const rssUrl = 'https://www.youtube.com/feeds/videos.xml?channel_id=' + CHANNEL_ID;
-  const res = await fetchWithRetry(
-    rssUrl,
-    {},
-    { label: 'YouTube RSS', timeoutMs: FETCH_TIMEOUT_MS, isWrite: false }
-  );
-  if (!res.ok) {
-    throw new Error('YouTube RSS取得失敗: ' + res.status);
+async function getUploadsPlaylistId(channelId, apiKey) {
+  const trimmedId = channelId.trim();
+  if (trimmedId.startsWith('UC') && trimmedId.length > 2) {
+    return 'UU' + trimmedId.slice(2);
   }
 
-  const xml = await res.text();
-  const entryRegex = /<entry>([\s\S]*?)<\/entry>/g;
-  const entries = [];
-  let match;
+  const url =
+    'https://www.googleapis.com/youtube/v3/channels?part=contentDetails&id=' +
+    encodeURIComponent(trimmedId);
+  const res = await fetchWithRetry(
+    url,
+    { headers: { 'X-Goog-Api-Key': apiKey } },
+    { label: 'YouTube Channels API', timeoutMs: FETCH_TIMEOUT_MS, isWrite: false }
+  );
 
-  while ((match = entryRegex.exec(xml)) !== null) {
-    const block = match[1];
-    const videoId = firstMatch(block, /<yt:videoId>(.*?)<\/yt:videoId>/);
-    const titleRaw = firstMatch(block, /<title>([\s\S]*?)<\/title>/);
-    const link = firstMatch(block, /<link rel="alternate" href="(.*?)"\/>/);
-    const publishedRaw = firstMatch(block, /<published>(.*?)<\/published>/);
-    const descriptionRaw = firstMatch(block, /<media:description>([\s\S]*?)<\/media:description>/);
+  if (!res.ok) {
+    throw new Error('YouTube Channels API失敗 HTTP ' + res.status + ': ' + (await res.text()));
+  }
 
-    if (videoId && titleRaw && link) {
-      entries.push({
-        sourceType: 'youtube',
-        id: videoId,
-        title: decodeXml(titleRaw),
-        link,
-        publishedAtMs: parseDateMs(publishedRaw),
-        description: descriptionRaw
-          ? normalizeText(decodeXml(descriptionRaw), EMBED_MAX_DESC_GRAPHEMES)
-          : '',
-        thumbnailUrl: 'https://i.ytimg.com/vi/' + videoId + '/maxresdefault.jpg',
-        thumbnailCandidates: [
-          'https://i.ytimg.com/vi/' + videoId + '/maxresdefault.jpg',
-          'https://i.ytimg.com/vi/' + videoId + '/sddefault.jpg',
-          'https://i.ytimg.com/vi/' + videoId + '/hqdefault.jpg'
-        ]
-      });
+  const json = await res.json();
+  const first = json && Array.isArray(json.items) && json.items.length > 0 ? json.items[0] : null;
+  const uploadsId =
+    first &&
+    first.contentDetails &&
+    first.contentDetails.relatedPlaylists &&
+    first.contentDetails.relatedPlaylists.uploads
+      ? String(first.contentDetails.relatedPlaylists.uploads)
+      : '';
+
+  if (!uploadsId) {
+    throw new Error('チャンネルのアップロード再生リストIDを取得できませんでした');
+  }
+  return uploadsId;
+}
+
+async function isYouTubeShort(item) {
+  const shortTagRegex = /(^|[\s\u3000])#shorts(?=$|[\s\u3000.,!?])/i;
+  if (item.title && shortTagRegex.test(item.title)) return true;
+  if (item.rawDescription && shortTagRegex.test(item.rawDescription)) return true;
+
+  try {
+    const res = await fetch('https://www.youtube.com/shorts/' + encodeURIComponent(item.id), {
+      method: 'HEAD',
+      redirect: 'manual',
+      headers: { 'User-Agent': 'smartgamecap-notifier/1.0' },
+      signal: AbortSignal.timeout(SHORTS_CHECK_TIMEOUT_MS)
+    });
+    if (res.status === 200) {
+      return true;
     }
+    return false;
+  } catch (err) {
+    console.log('[動画] ショート判定をスキップ（通常動画として続行）:', item.id, err.message);
+    return false;
+  }
+}
+
+async function checkYouTube() {
+  const apiKey = YOUTUBE_API_KEY ? YOUTUBE_API_KEY.trim() : '';
+  const uploadsPlaylistId = await getUploadsPlaylistId(CHANNEL_ID, apiKey);
+
+  const apiUrl =
+    'https://www.googleapis.com/youtube/v3/playlistItems?part=snippet,contentDetails,status&playlistId=' +
+    encodeURIComponent(uploadsPlaylistId) +
+    '&maxResults=' +
+    YOUTUBE_API_MAX_RESULTS;
+
+  const res = await fetchWithRetry(
+    apiUrl,
+    { headers: { 'X-Goog-Api-Key': apiKey } },
+    { label: 'YouTube Data API', timeoutMs: FETCH_TIMEOUT_MS, isWrite: false }
+  );
+
+  if (!res.ok) {
+    throw new Error('YouTube Data API取得失敗 HTTP ' + res.status + ': ' + (await res.text()));
+  }
+
+  const json = await res.json();
+  const items = json && Array.isArray(json.items) ? json.items : [];
+  const entries = [];
+
+  for (const row of items) {
+    const snippet = row && row.snippet ? row.snippet : null;
+    const contentDetails = row && row.contentDetails ? row.contentDetails : null;
+    const status = row && row.status ? row.status : null;
+
+    if (status && status.privacyStatus && status.privacyStatus !== 'public') {
+      continue;
+    }
+
+    let videoId = '';
+    if (contentDetails && contentDetails.videoId) {
+      videoId = String(contentDetails.videoId);
+    } else if (snippet && snippet.resourceId && snippet.resourceId.videoId) {
+      videoId = String(snippet.resourceId.videoId);
+    }
+
+    const title = snippet && snippet.title ? String(snippet.title).trim() : '';
+    if (!videoId) continue;
+    if (!title) continue;
+    if (title === 'Private video') continue;
+    if (title === 'Deleted video') continue;
+
+    const rawDescription = snippet && snippet.description ? String(snippet.description) : '';
+    let publishedRaw = '';
+    if (contentDetails && contentDetails.videoPublishedAt) {
+      publishedRaw = String(contentDetails.videoPublishedAt);
+    } else if (snippet && snippet.publishedAt) {
+      publishedRaw = String(snippet.publishedAt);
+    }
+
+    const thumbs = snippet && snippet.thumbnails ? snippet.thumbnails : {};
+    const thumbnailCandidates = [];
+    if (thumbs.maxres && thumbs.maxres.url) {
+      addUniqueUrl(thumbnailCandidates, thumbs.maxres.url);
+    }
+    if (thumbs.standard && thumbs.standard.url) {
+      addUniqueUrl(thumbnailCandidates, thumbs.standard.url);
+    }
+    if (thumbs.high && thumbs.high.url) {
+      addUniqueUrl(thumbnailCandidates, thumbs.high.url);
+    }
+    addUniqueUrl(thumbnailCandidates, 'https://i.ytimg.com/vi/' + videoId + '/maxresdefault.jpg');
+    addUniqueUrl(thumbnailCandidates, 'https://i.ytimg.com/vi/' + videoId + '/sddefault.jpg');
+    addUniqueUrl(thumbnailCandidates, 'https://i.ytimg.com/vi/' + videoId + '/hqdefault.jpg');
+
+    const primaryThumb =
+      thumbnailCandidates.length > 0
+        ? thumbnailCandidates[0]
+        : 'https://i.ytimg.com/vi/' + videoId + '/maxresdefault.jpg';
+
+    entries.push({
+      sourceType: 'youtube',
+      id: videoId,
+      title,
+      link: 'https://www.youtube.com/watch?v=' + videoId,
+      publishedAtMs: parseDateMs(publishedRaw),
+      rawDescription,
+      description: rawDescription
+        ? normalizeText(rawDescription, EMBED_MAX_DESC_GRAPHEMES)
+        : '',
+      thumbnailUrl: primaryThumb,
+      thumbnailCandidates
+    });
   }
 
   return await processNewItems(entries, {
@@ -1575,7 +1690,7 @@ async function checkYouTube() {
     stateFile: YOUTUBE_STATE_FILE,
     defaultTags: YOUTUBE_DEFAULT_TAGS,
     draftMode: YOUTUBE_DRAFT_MODE,
-    skipFilter: item => EXCLUDE_SHORTS && item.link.includes('/shorts/')
+    skipFilter: EXCLUDE_SHORTS ? isYouTubeShort : null
   });
 }
 
@@ -1633,7 +1748,9 @@ async function main() {
   if (DRY_RUN) {
     console.log('=== DRY RUN モード: 投稿・Discord通知・削除・状態保存は行いません ===');
     console.log(
-      'BLUESKY_HANDLE設定有無:',
+      'YOUTUBE_API_KEY設定有無:',
+      Boolean(YOUTUBE_API_KEY),
+      '/ BLUESKY_HANDLE設定有無:',
       Boolean(BLUESKY_HANDLE),
       '/ BLUESKY_APP_PASSWORD設定有無:',
       Boolean(BLUESKY_APP_PASSWORD)
@@ -1642,13 +1759,14 @@ async function main() {
 
   const required = [
     CHANNEL_ID,
+    YOUTUBE_API_KEY,
     DISCORD_WEBHOOK_URL,
     BUFFER_API_KEY,
     BUFFER_CHANNEL_ID
   ];
   if (required.some(v => !v)) {
     throw new Error(
-      '環境変数（YOUTUBE_CHANNEL_ID / DISCORD_WEBHOOK_URL / BUFFER_API_KEY / BUFFER_CHANNEL_ID）のいずれかが未設定です'
+      '環境変数（YOUTUBE_CHANNEL_ID / YOUTUBE_API_KEY / DISCORD_WEBHOOK_URL / BUFFER_API_KEY / BUFFER_CHANNEL_ID）のいずれかが未設定です'
     );
   }
 
