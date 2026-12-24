@@ -29,6 +29,7 @@ const STOP_ON_MISSING_LAST_ID = true; // lastIdが最新一覧に見つからな
 // YouTube設定（Data API v3）
 const YOUTUBE_API_MAX_RESULTS = 15; // 1回の取得件数（最大50、消費は常に1ユニット）
 const EXCLUDE_SHORTS = true; // ショート動画を除外する場合は true
+const YOUTUBE_LATEST_ONLY = true; // 複数本を同時検知したとき最新の1本だけ投稿する場合は true
 const YOUTUBE_STATE_FILE = 'last_video_id.txt';
 const YOUTUBE_DRAFT_MODE = false; // 本番運用は false（下書きテスト時のみ true）
 
@@ -204,6 +205,22 @@ function isItemTooOld(item, nowMs) {
   if (MAX_ITEM_AGE_HOURS <= 0) return false;
   if (item.publishedAtMs === null) return false;
   return nowMs - item.publishedAtMs > MAX_ITEM_AGE_HOURS * 60 * 60 * 1000;
+}
+
+function pickLatestByPublishedAt(items) {
+  let best = items[0];
+  for (let i = 1; i < items.length; i++) {
+    const candidate = items[i];
+    if (candidate.publishedAtMs === null) continue;
+    if (best.publishedAtMs === null) {
+      best = candidate;
+      continue;
+    }
+    if (candidate.publishedAtMs > best.publishedAtMs) {
+      best = candidate;
+    }
+  }
+  return best;
 }
 
 function utf8ByteLength(str) {
@@ -1314,7 +1331,10 @@ async function previewItemForDryRun(item, defaultTags, label) {
   console.log('-------------------------------------------');
 }
 
-async function processNewItems(entries, { label, stateFile, defaultTags, draftMode, skipFilter }) {
+async function processNewItems(
+  entries,
+  { label, stateFile, defaultTags, draftMode, skipFilter, latestOnly }
+) {
   if (entries.length === 0) {
     console.log('[' + label + '] フィードに項目がありません');
     return false;
@@ -1405,20 +1425,38 @@ async function processNewItems(entries, { label, stateFile, defaultTags, draftMo
     return false;
   }
 
-  const ordered = eligible.reverse();
-  const capped = ordered.length > MAX_POSTS_PER_RUN;
-  const toProcess = capped ? ordered.slice(0, MAX_POSTS_PER_RUN) : ordered;
+  let toProcess;
+  let capped = false;
 
-  if (capped) {
+  if (latestOnly && eligible.length > 1) {
+    const latestItem = pickLatestByPublishedAt(eligible);
+    toProcess = [latestItem];
     console.log(
       '[' +
         label +
         '] 新着 ' +
-        ordered.length +
-        '件のうち、安全のため今回 ' +
-        MAX_POSTS_PER_RUN +
-        '件のみ処理します（残りは次回実行）'
+        eligible.length +
+        '件を検知したため、公開日時が最新の1件のみ投稿します（他 ' +
+        (eligible.length - 1) +
+        '件はスキップ） -> ' +
+        latestItem.title
     );
+  } else {
+    const ordered = eligible.reverse();
+    capped = ordered.length > MAX_POSTS_PER_RUN;
+    toProcess = capped ? ordered.slice(0, MAX_POSTS_PER_RUN) : ordered;
+
+    if (capped) {
+      console.log(
+        '[' +
+          label +
+          '] 新着 ' +
+          ordered.length +
+          '件のうち、安全のため今回 ' +
+          MAX_POSTS_PER_RUN +
+          '件のみ処理します（残りは次回実行）'
+      );
+    }
   }
 
   if (DRY_RUN) {
@@ -1690,7 +1728,8 @@ async function checkYouTube() {
     stateFile: YOUTUBE_STATE_FILE,
     defaultTags: YOUTUBE_DEFAULT_TAGS,
     draftMode: YOUTUBE_DRAFT_MODE,
-    skipFilter: EXCLUDE_SHORTS ? isYouTubeShort : null
+    skipFilter: EXCLUDE_SHORTS ? isYouTubeShort : null,
+    latestOnly: YOUTUBE_LATEST_ONLY
   });
 }
 
@@ -1740,7 +1779,8 @@ async function checkWordPress() {
     label: '記事',
     stateFile: WP_STATE_FILE,
     defaultTags: WP_DEFAULT_TAGS,
-    draftMode: WP_DRAFT_MODE
+    draftMode: WP_DRAFT_MODE,
+    latestOnly: false
   });
 }
 
