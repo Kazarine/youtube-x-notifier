@@ -1,0 +1,63 @@
+name: Bluesky to X Crossposter
+
+on:
+  schedule:
+    - cron: '*/10 * * * *'
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'テスト実行（Xへは投稿せずログ出力のみ）'
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: bsky-to-x
+  cancel-in-progress: false
+
+jobs:
+  crosspost:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Run Bluesky to X crossposter
+        env:
+          BLUESKY_HANDLE: ${{ secrets.BLUESKY_HANDLE }}
+          BUFFER_API_KEY: ${{ secrets.BUFFER_API_KEY }}
+          BUFFER_CHANNEL_ID: ${{ secrets.BUFFER_CHANNEL_ID }}
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: node bsky-to-x.js
+
+      - name: Save last_bsky_uri.txt
+        run: |
+          if [ -f last_bsky_uri.txt ]; then
+            git config user.name "github-actions[bot]"
+            git config user.email "github-actions[bot]@users.noreply.github.com"
+            git add last_bsky_uri.txt
+            if ! git diff --cached --quiet; then
+              git commit -m "Update last_bsky_uri.txt"
+              git pull --rebase
+              git push
+            fi
+          fi
+
+      - name: Notify Discord on failure
+        if: failure()
+        env:
+          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+        run: |
+          if [ -n "$DISCORD_WEBHOOK_URL" ]; then
+            curl -s -X POST "$DISCORD_WEBHOOK_URL" \
+              -H "Content-Type: application/json" \
+              -d '{"content":"⚠️ Bluesky → X 自動転送ワークフローが失敗しました。GitHub Actionsのログを確認してください。"}'
+          fi
