@@ -1,9 +1,10 @@
 name: YouTube & WordPress Notifier
 
 on:
-  schedule:
-    - cron: '*/10 * * * *' # 10分おきに実行
-  workflow_dispatch: # 手動テスト実行用ボタンを有効化
+  # XserverのCronから10分おきにworkflow_dispatchで起動するため停止中
+  # schedule:
+  #   - cron: '*/10 * * * *'
+  workflow_dispatch:
     inputs:
       dry_run:
         description: 'ドライラン（投稿・削除・状態保存をせず確認ログのみ出力）'
@@ -40,7 +41,7 @@ jobs:
           BUFFER_CHANNEL_ID: ${{ secrets.BUFFER_CHANNEL_ID }}
           BLUESKY_HANDLE: ${{ secrets.BLUESKY_HANDLE }}
           BLUESKY_APP_PASSWORD: ${{ secrets.BLUESKY_APP_PASSWORD }}
-          DRY_RUN: ${{ inputs.dry_run }}
+          DRY_RUN: ${{ inputs.dry_run || 'false' }}
         run: node check.js
 
       - name: Commit updated state files
@@ -69,7 +70,7 @@ jobs:
           DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
           EVENT_NAME: ${{ github.event_name }}
-          DRY_RUN: ${{ inputs.dry_run }}
+          DRY_RUN: ${{ inputs.dry_run || 'false' }}
         run: |
           node -e '
             const urlStr = process.env.DISCORD_WEBHOOK_URL;
