@@ -72,8 +72,8 @@ async function getOrganizationId() {
 
 async function waitForAssetReady(orgId, assetId) {
   const query = [
-    'query GetAssets($orgId: OrganizationId!,$ids: [AssetId!]!) {',
-    '  assets(input: { organizationId: $orgId, ids:$ids }) {',
+    'query GetAssets($orgId: OrganizationId!, $ids: [AssetId!]!) {',
+    '  assets(input: { organizationId: $orgId, ids: $ids }) {',
     '    edges { node { id status } }',
     '  }',
     '}'
@@ -177,11 +177,16 @@ async function createBufferPost(text, assetIds) {
 }
 
 function restoreFacetLinks(text, facets) {
-  if (!text || !Array.isArray(facets) || !facets.length) return text;
+  if (!text) return text;
+  if (!Array.isArray(facets)) return text;
+  if (!facets.length) return text;
+
   const linkEdits = [];
   for (let i = 0; i < facets.length; i++) {
     const f = facets[i];
-    if (!f || !f.index || !Array.isArray(f.features)) continue;
+    if (!f) continue;
+    if (!f.index) continue;
+    if (!Array.isArray(f.features)) continue;
     for (let j = 0; j < f.features.length; j++) {
       const feat = f.features[j];
       if (feat && feat.$type === 'app.bsky.richtext.facet#link' && feat.uri) {
@@ -199,7 +204,9 @@ function restoreFacetLinks(text, facets) {
   let buf = Buffer.from(text, 'utf8');
   for (let k = 0; k < linkEdits.length; k++) {
     const e = linkEdits[k];
-    if (e.start < 0 || e.end > buf.length || e.start >= e.end) continue;
+    if (e.start < 0) continue;
+    if (e.end > buf.length) continue;
+    if (e.start >= e.end) continue;
     const before = buf.subarray(0, e.start);
     const after = buf.subarray(e.end);
     const replacement = Buffer.from(e.uri, 'utf8');
