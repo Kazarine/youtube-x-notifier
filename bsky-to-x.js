@@ -178,3 +178,161 @@ async function createBufferPost(text, assetIds) {
 
 function restoreFacetLinks(text, facets) {
   if (!text || !Array.isArray(facets) || !facets.length) return text;
+  const linkEdits = [];
+  for (let i = 0; i < facets.length; i++) {
+    const f = facets[i];
+    if (!f || !f.index || !Array.isArray(f.features)) continue;
+    for (let j = 0; j < f.features.length; j++) {
+      const feat = f.features[j];
+      if (feat && feat.$type === 'app.bsky.richtext.facet#link' && feat.uri) {
+        linkEdits.push({
+          start: f.index.byteStart,
+          end: f.index.byteEnd,
+          uri: feat.uri
+        });
+      }
+    }
+  }
+  if (!linkEdits.length) return text;
+
+  linkEdits.sort(function (a, b) { return b.start - a.start; });
+  let buf = Buffer.from(text, 'utf8');
+  for (let k = 0; k < linkEdits.length; k++) {
+    const e = linkEdits[k];
+    if (e.start < 0 || e.end > buf.length || e.start >= e.end) continue;
+    const before = buf.subarray(0, e.start);
+    const after = buf.subarray(e.end);
+    const replacement = Buffer.from(e.uri, 'utf8');
+    buf = Buffer.concat([before, replacement, after]);
+  }
+  return buf.toString('utf8');
+}
+
+function buildBskyPostUrl(handle, uri) {
+  const parts = String(uri).split('/');
+  const rkey = parts[parts.length - 1];
+  return 'https://bsky.app/profile/' + handle + '/post/' + rkey;
+}
+
+function extractImages(embed) {
+  if (!embed) return [];
+  if (embed.$type === 'app.bsky.embed.images#view' && Array.isArray(embed.images)) {
+    return embed.images.slice(0, 4).map(function (img) { return img.fullsize; });
+  }
+  if (embed.$type === 'app.bsky.embed.recordWithMedia#view'
+    && embed.media
+    && embed.media.$type === 'app.bsky.embed.images#view'
+    && Array.isArray(embed.media.images)) {
+    return embed.media.images.slice(0, 4).map(function (img) { return img.fullsize; });
+  }
+  return [];
+}
+
+function needsBskyBacklink(embed) {
+  if (!embed) return false;
+  if (embed.$type === 'app.bsky.embed.video#view') return true;
+  if (embed.$type === 'app.bsky.embed.record#view') return true;
+  if (embed.$type === 'app.bsky.embed.recordWithMedia#view') return true;
+  return false;
+}
+
+function buildFinalText(post) {
+  const record = post.record ? post.record : {};
+  const rawText = record.text ? record.text : '';
+  let text = restoreFacetLinks(rawText, record.facets);
+
+  if (post.embed && post.embed.$type === 'app.bsky.embed.external#view') {
+    const extUri = post.embed.external && post.embed.external.uri ? post.embed.external.uri : '';
+    if (extUri && text.indexOf(extUri) === -1) {
+      text = text ? (text + '\n' + extUri) : extUri;
+    }
+  }
+
+  if (needsBskyBacklink(post.embed)) {
+    const bskyUrl = buildBskyPostUrl(BSKY_HANDLE, post.uri);
+    if (text.indexOf(bskyUrl) === -1) {
+      text = text ? (text + '\n' + bskyUrl) : bskyUrl;
+    }
+  }
+
+  return text;
+}
+
+function shouldSkip(post, restoredText) {
+  if (restoredText.indexOf(MANUAL_SKIP_MARKER) !== -1) return 'manual_lock';
+  for (let i = 0; i < SKIP_KEYWORDS.length; i++) {
+    if (restoredText.indexOf(SKIP_KEYWORDS[i]) !== -1) return 'auto_notified';
+  }
+  if (post.embed && post.embed.$type === 'app.bsky.embed.external#view') {
+    const extUri = post.embed.external && post.embed.external.uri ? post.embed.external.uri : '';
+    for (let j = 0; j < SKIP_KEYWORDS.length; j++) {
+      if (extUri.indexOf(SKIP_KEYWORDS[j]) !== -1) return 'auto_notified';
+    }
+  }
+  return '';
+}
+
+async function main() {
+  const apiUrl = 'https://public.api.bsky.app/xrpc/app.bsky.feed.getAuthorFeed?actor='
+    + encodeURIComponent(BSKY_HANDLE) + '&limit=10&filter=posts_no_replies';
+  const feedRes = await fetchJson(apiUrl, { method: 'GET' });
+  const feed = feedRes.data.feed ? feedRes.data.feed : [];
+
+  const ownPosts = feed.filter(function (item) {
+    return !item.reason && item.post && item.post.author
+      && item.post.author.handle === BSKY_HANDLE;
+  }).map(function (item) { return item.post; });
+
+  if (!ownPosts.length) return;
+
+  const lastUri = fs.existsSync(STATE_FILE)
+    ? fs.readFileSync(STATE_FILE, 'utf8').trim() : '';
+
+  if (!lastUri) {
+    fs.writeFileSync(STATE_FILE, ownPosts[0].uri + '\n');
+    console.log('Initialized state with: ' + ownPosts[0].uri);
+    return;
+  }
+
+  const newPosts = [];
+  for (let i = 0; i < ownPosts.length; i++) {
+    if (ownPosts[i].uri === lastUri) break;
+    newPosts.push(ownPosts[i]);
+  }
+  if (!newPosts.length) return;
+
+  const toProcess = newPosts.reverse().slice(-MAX_POSTS_PER_RUN);
+  const orgId = DRY_RUN ? 'dry-run-org' : await getOrganizationId();
+
+  for (let k = 0; k < toProcess.length; k++) {
+    const post = toProcess[k];
+    const finalText = buildFinalText(post);
+    const skipReason = shouldSkip(post, finalText);
+
+    if (skipReason) {
+      console.log('Skipped (' + skipReason + '): ' + post.uri);
+      fs.writeFileSync(STATE_FILE, post.uri + '\n');
+      continue;
+    }
+
+    const imageUrls = extractImages(post.embed);
+
+    if (DRY_RUN) {
+      console.log('[DRY_RUN] text=' + finalText + ' / images=' + JSON.stringify(imageUrls));
+    } else {
+      const assetIds = [];
+      for (let m = 0; m < imageUrls.length; m++) {
+        const assetId = await uploadImageToBuffer(orgId, imageUrls[m], m);
+        assetIds.push(assetId);
+      }
+      await createBufferPost(finalText, assetIds);
+      console.log('Posted to X via Buffer: ' + post.uri + ' (images: ' + assetIds.length + ')');
+    }
+    fs.writeFileSync(STATE_FILE, post.uri + '\n');
+  }
+}
+
+main().catch(function (err) {
+  console.error(err);
+  process.exit(1);
+});
