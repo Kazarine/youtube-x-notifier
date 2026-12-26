@@ -7,10 +7,38 @@ const DRY_RUN = process.env.DRY_RUN === 'true';
 
 const STATE_FILE = 'last_bsky_uri.txt';
 const SKIP_KEYWORDS = ['smartgamecap.net', 'youtu.be/', 'youtube.com/watch'];
+const MANUAL_SKIP_MARKER = '🔒';
 const MAX_POSTS_PER_RUN = 3;
+const FETCH_TIMEOUT_MS = 15000;
 
-async function fetchJson(url, options) {
-  const res = await fetch(url, options);
+async function fetchWithRetry(url, options, timeoutMs) {
+  const limit = timeoutMs ? timeoutMs : FETCH_TIMEOUT_MS;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const controller = new AbortController();
+    const timer = setTimeout(function () { controller.abort(); }, limit);
+    try {
+      const merged = Object.assign({}, options, { signal: controller.signal });
+      const res = await fetch(url, merged);
+      clearTimeout(timer);
+      const isTransient = res.status === 429 ? true : (res.status >= 500 ? true : false);
+      if (isTransient && attempt === 0) {
+        await new Promise(function (r) { setTimeout(r, 3000); });
+        continue;
+      }
+      return res;
+    } catch (err) {
+      clearTimeout(timer);
+      if (attempt === 0) {
+        await new Promise(function (r) { setTimeout(r, 3000); });
+        continue;
+      }
+      throw err;
+    }
+  }
+}
+
+async function fetchJson(url, options, timeoutMs) {
+  const res = await fetchWithRetry(url, options, timeoutMs);
   const text = await res.text();
   let data = null;
   try { data = JSON.parse(text); } catch (e) { data = { raw: text }; }
@@ -44,8 +72,8 @@ async function getOrganizationId() {
 
 async function waitForAssetReady(orgId, assetId) {
   const query = [
-    'query GetAssets($orgId: OrganizationId!, $ids: [AssetId!]!) {',
-    '  assets(input: { organizationId: $orgId, ids: $ids }) {',
+    'query GetAssets($orgId: OrganizationId!,$ids: [AssetId!]!) {',
+    '  assets(input: { organizationId: $orgId, ids:$ids }) {',
     '    edges { node { id status } }',
     '  }',
     '}'
@@ -65,7 +93,7 @@ async function waitForAssetReady(orgId, assetId) {
 }
 
 async function uploadImageBytesFallback(orgId, imageUrl, filename) {
-  const imgRes = await fetch(imageUrl);
+  const imgRes = await fetchWithRetry(imageUrl, { method: 'GET' }, 20000);
   if (!imgRes.ok) throw new Error('Failed to fetch Bluesky image: ' + imgRes.status);
   const buf = Buffer.from(await imgRes.arrayBuffer());
   const meta = 'filename ' + Buffer.from(filename).toString('base64')
@@ -81,7 +109,7 @@ async function uploadImageBytesFallback(orgId, imageUrl, filename) {
       'Upload-Metadata': meta
     },
     body: buf
-  });
+  }, 30000);
   return res.data.id;
 }
 
@@ -90,7 +118,7 @@ async function uploadImageToBuffer(orgId, imageUrl, index) {
   const ext = isPng ? 'png' : 'jpg';
   const filename = 'bsky_' + index + '.' + ext;
 
-  const res = await fetch('https://uploads.buffer.com/uploads/url', {
+  const res = await fetchWithRetry('https://uploads.buffer.com/uploads/url', {
     method: 'POST',
     headers: {
       'Authorization': 'Bearer ' + BUFFER_API_KEY,
@@ -101,7 +129,7 @@ async function uploadImageToBuffer(orgId, imageUrl, index) {
       url: imageUrl,
       metadata: { filename: filename, organizationId: orgId }
     })
-  });
+  }, 40000);
 
   if (res.status === 422) {
     return await uploadImageBytesFallback(orgId, imageUrl, filename);
@@ -148,88 +176,5 @@ async function createBufferPost(text, assetIds) {
   return data.createPost;
 }
 
-function extractImages(embed) {
-  if (!embed) return [];
-  if (embed.$type === 'app.bsky.embed.images#view' && Array.isArray(embed.images)) {
-    return embed.images.slice(0, 4).map(function (img) { return img.fullsize; });
-  }
-  return [];
-}
-
-function shouldSkip(post) {
-  const record = post.record ? post.record : {};
-  const text = record.text ? record.text : '';
-  for (let i = 0; i < SKIP_KEYWORDS.length; i++) {
-    if (text.indexOf(SKIP_KEYWORDS[i]) !== -1) return true;
-  }
-  if (post.embed && post.embed.$type === 'app.bsky.embed.external#view') {
-    const extUri = post.embed.external ? post.embed.external.uri : '';
-    for (let j = 0; j < SKIP_KEYWORDS.length; j++) {
-      if (extUri.indexOf(SKIP_KEYWORDS[j]) !== -1) return true;
-    }
-  }
-  return false;
-}
-
-async function main() {
-  const apiUrl = 'https://public.api.bsky.app/xrpc/app.bsky.feed.getAuthorFeed?actor='
-    + encodeURIComponent(BSKY_HANDLE) + '&limit=10&filter=posts_no_replies';
-  const feedRes = await fetchJson(apiUrl, { method: 'GET' });
-  const feed = feedRes.data.feed ? feedRes.data.feed : [];
-
-  const ownPosts = feed.filter(function (item) {
-    return !item.reason && item.post && item.post.author
-      && item.post.author.handle === BSKY_HANDLE;
-  }).map(function (item) { return item.post; });
-
-  if (!ownPosts.length) return;
-
-  const lastUri = fs.existsSync(STATE_FILE)
-    ? fs.readFileSync(STATE_FILE, 'utf8').trim() : '';
-
-  if (!lastUri) {
-    fs.writeFileSync(STATE_FILE, ownPosts[0].uri + '\n');
-    console.log('Initialized state with: ' + ownPosts[0].uri);
-    return;
-  }
-
-  const newPosts = [];
-  for (let i = 0; i < ownPosts.length; i++) {
-    if (ownPosts[i].uri === lastUri) break;
-    newPosts.push(ownPosts[i]);
-  }
-  if (!newPosts.length) return;
-
-  const toProcess = newPosts.reverse().slice(-MAX_POSTS_PER_RUN);
-  const orgId = DRY_RUN ? 'dry-run-org' : await getOrganizationId();
-
-  for (let k = 0; k < toProcess.length; k++) {
-    const post = toProcess[k];
-    if (shouldSkip(post)) {
-      console.log('Skipped auto-notified post: ' + post.uri);
-      fs.writeFileSync(STATE_FILE, post.uri + '\n');
-      continue;
-    }
-
-    const text = post.record && post.record.text ? post.record.text : '';
-    const imageUrls = extractImages(post.embed);
-
-    if (DRY_RUN) {
-      console.log('[DRY_RUN] text=' + text + ' / images=' + JSON.stringify(imageUrls));
-    } else {
-      const assetIds = [];
-      for (let m = 0; m < imageUrls.length; m++) {
-        const assetId = await uploadImageToBuffer(orgId, imageUrls[m], m);
-        assetIds.push(assetId);
-      }
-      await createBufferPost(text, assetIds);
-      console.log('Posted to X via Buffer: ' + post.uri + ' (images: ' + assetIds.length + ')');
-    }
-    fs.writeFileSync(STATE_FILE, post.uri + '\n');
-  }
-}
-
-main().catch(function (err) {
-  console.error(err);
-  process.exit(1);
-});
+function restoreFacetLinks(text, facets) {
+  if (!text || !Array.isArray(facets) || !facets.length) return text;
