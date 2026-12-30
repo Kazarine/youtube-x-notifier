@@ -35,7 +35,7 @@ const YOUTUBE_DRAFT_MODE = false; // 本番運用は false（下書きテスト�
 
 // WordPress設定
 const WP_ENABLED = true; // WordPress監視を有効にする場合は true
-const WP_RSS_URL = 'https://smartgamecap.net/?feed=rss2';
+const WP_RSS_URL = 'https://smartgamecap.net/?feed=rss2&cat=-264,-265';
 const WP_STATE_FILE = 'last_wp_id.txt';
 const WP_DRAFT_MODE = false; // 本番運用は false（下書きテスト時のみ true）
 
